@@ -1,0 +1,967 @@
+diff --git a/ai-bridge/config/api-config.js b/ai-bridge/config/api-config.js
+index 45dad597..3a0b94ca 100644
+--- a/ai-bridge/config/api-config.js
++++ b/ai-bridge/config/api-config.js
+@@ -512,6 +512,20 @@ export function loadClaudeSettings() {
+   return readClaudeSettingsFromDisk();
+ }
+ 
++/**
++ * CLI-parity steering & /goal turn extension (see docs/feat/cli-parity-steering.md).
++ *
++ * This is a PLUGIN feature flag, deliberately stored in the plugin's own
++ * ~/.codemoss/config.json (top-level "steeringEnabled": true) rather than in
++ * Claude's settings.json — it is not an official Claude Code setting. Read
++ * fresh from disk on every call so flipping the flag applies to the next
++ * message (and, via steerMessagePersistent's live re-check, even to the
++ * in-flight turn) without a restart.
++ */
++export function isSteeringEnabled() {
++  return loadCodemossConfig()?.steeringEnabled === true;
++}
++
+ /**
+  * Configure the API Key.
+  * @returns {Object} Contains apiKey, baseUrl, authType and their sources
+diff --git a/ai-bridge/daemon.js b/ai-bridge/daemon.js
+index 6c4a77ec..1aa9fa0e 100644
+--- a/ai-bridge/daemon.js
++++ b/ai-bridge/daemon.js
+@@ -37,7 +37,8 @@ import {
+   abortCurrentTurn,
+   resetRuntimePersistent,
+   getContextUsagePersistent,
+-  setPermissionModePersistent
++  setPermissionModePersistent,
++  steerMessagePersistent
+ } from './services/claude/persistent-query-service.js';
+ import { injectStartupEnvVars, isWebviewControlledEnvVar, isDangerousEnvVar } from './config/api-config.js';
+ import { cleanupStaleTempImages } from './services/claude/attachment-service.js';
+@@ -646,6 +647,23 @@ async function processRequest(request) {
+       return;
+     }
+ 
++    // Mid-turn message steering bypasses the command queue: it injects a user
++    // message into the runtime backing the in-progress turn, so queuing it
++    // behind that turn's processRequest would defer it until the turn ends —
++    // exactly the behavior it exists to avoid. Like setPermissionMode it runs
++    // fire-and-forget and emits its own done signal; success=false tells the
++    // caller to fall back to a regular send after the turn completes.
++    if (request.method === 'claude.steerMessage') {
++      const steerId = request.id || '0';
++      steerMessagePersistent(request.params || {})
++        .then((steered) => writeRawLine({ id: steerId, done: true, success: steered === true }))
++        .catch((e) => {
++          _originalStderrWrite(`[daemon] steerMessage error: ${e.message}\n`, 'utf8');
++          writeRawLine({ id: steerId, done: true, success: false, error: e.message || String(e) });
++        });
++      return;
++    }
++
+     // Command requests are serialized to prevent activeRequestId conflicts
+     commandQueue = commandQueue
+       .then(() => processRequest(request))
+diff --git a/ai-bridge/services/claude/persistent-query-service.js b/ai-bridge/services/claude/persistent-query-service.js
+index 208a0177..282217a9 100644
+--- a/ai-bridge/services/claude/persistent-query-service.js
++++ b/ai-bridge/services/claude/persistent-query-service.js
+@@ -5,6 +5,7 @@
+ 
+ import {
+   isCustomBaseUrl,
++  isSteeringEnabled,
+   loadClaudeSettings,
+   setupApiKey,
+   buildCliEnv,
+@@ -121,13 +122,15 @@ function resolveRequestModelState(modelId, settingsEnv) {
+   };
+ }
+ 
+-function buildQueryOptions(workingDirectory, sdkModelName, permissionMode, maxThinkingTokens, reasoningEffort, streamingEnabled, systemPromptAppend, requestedSessionId, mcpServers, modelId) {
++function buildQueryOptions(workingDirectory, sdkModelName, permissionMode, maxThinkingTokens, reasoningEffort, streamingEnabled, systemPromptAppend, requestedSessionId, mcpServers, modelId, steeringEnabled) {
+   const claudeCliOverride = getClaudeCliPathOverride();
+   return {
+     cwd: workingDirectory,
+     permissionMode,
+     model: sdkModelName,
+-    maxTurns: 100,
++    // /goal runs iterate across many agentic turns; give them headroom when
++    // CLI-parity mode is enabled instead of cutting off at 100.
++    maxTurns: steeringEnabled ? 1000 : 100,
+     enableFileCheckpointing: true,
+     env: buildCliEnv(),
+     settings: buildWebviewControlledSettingsOverride(modelId),
+@@ -206,6 +209,11 @@ async function buildRequestContext(params, withAttachments, overrides = {}) {
+ 
+   const permissionMode = normalizePermissionMode(params.permissionMode);
+   const streamingEnabled = resolveStreamingEnabled(params, settings);
++  // Opt-in CLI-parity behavior (mid-turn steered messages + /goal turn
++  // extension). Off by default; enabled via the PLUGIN config
++  // ~/.codemoss/config.json top-level "steeringEnabled": true (not an
++  // official Claude settings.json field).
++  const steeringEnabled = isSteeringEnabled();
+   const reasoningEffort = resolveReasoningEffort(params);
+   const maxThinkingTokens = resolveThinkingTokens(params, settings);
+   const systemPromptAppend = buildSystemPromptAppend(params);
+@@ -215,7 +223,7 @@ async function buildRequestContext(params, withAttachments, overrides = {}) {
+   const options = buildQueryOptions(
+     workingDirectory, sdkModelName, permissionMode,
+     maxThinkingTokens, reasoningEffort, streamingEnabled, systemPromptAppend, requestedSessionId,
+-    mcpServers, modelId
++    mcpServers, modelId, steeringEnabled
+   );
+ 
+   const userMessage = await buildUserMessage(params, withAttachments, requestedSessionId, resolvedModelId);
+@@ -229,6 +237,7 @@ async function buildRequestContext(params, withAttachments, overrides = {}) {
+     requestedSessionId,
+     runtimeSessionEpoch,
+     streamingEnabled,
++    steeringEnabled,
+     options,
+     userMessage,
+     sdkModelName,
+@@ -271,6 +280,9 @@ async function executeTurn(runtime, requestContext, turnMeta) {
+     // Create and register turnSink after beginRuntimeTurn to avoid race
+     // (ensures executeTurn is ready to consume before perpetual reader can push)
+     runtime.turnSink = createTurnSink();
++    // Expose the live turn state so steerMessagePersistent (queue-bypass path)
++    // can inject mid-turn user messages and bump pendingSteerCount.
++    runtime.activeTurnState = turnState;
+ 
+     console.log('[MESSAGE_START]');
+     runtime.inputStream.enqueue(requestContext.userMessage);
+@@ -327,11 +339,41 @@ async function executeTurn(runtime, requestContext, turnMeta) {
+         registerRuntimeSession(runtime, msg.session_id, { registerActiveQueryResult, removeSession });
+       }
+ 
++      // /goal lifecycle: the CLI emits 'active_goal' when the goal Stop hook
++      // reports not-yet-met (value: {...}) or met/cleared (value: null).
++      if (msg?.type === 'active_goal') {
++        turnState.goalActive = msg.value != null;
++      }
++
++      // session_state_changed 'idle' is the CLI's authoritative turn-over
++      // signal. When steering/goal work keeps the session busy past the first
++      // `result`, this — not `result` — ends the request.
++      if (msg?.type === 'system' && msg.subtype === 'session_state_changed') {
++        turnState.sessionStateSeen = true;
++        turnState.lastSessionState = msg.state;
++        if (msg.state === 'idle' && turnState.resultSeen) {
++          break;
++        }
++      }
++
+       if (msg?.type === 'result') {
+         if (msg.is_error) {
+           throw new Error(msg.result || msg.message || 'API request failed');
+         }
+-        break;
++        turnState.resultSeen = true;
++        // With steering enabled, steered messages or an active /goal enqueue
++        // further CLI-internal turns after this result. Keep the request open
++        // until the session goes idle so those turns stream to the UI instead
++        // of being dropped inter-turn. Guarded on sessionStateSeen so CLIs
++        // that never emit session_state_changed keep the legacy behavior
++        // (break on first result, never hang waiting for an idle signal).
++        const waitForIdle = turnState.steeringEnabled
++          && turnState.sessionStateSeen
++          && turnState.lastSessionState !== 'idle'
++          && (turnState.pendingSteerCount > 0 || turnState.goalActive);
++        if (!waitForIdle) {
++          break;
++        }
+       }
+     }
+ 
+@@ -379,6 +421,7 @@ async function executeTurn(runtime, requestContext, turnMeta) {
+     endRuntimeTurn(runtime);
+     // Clear turnSink after endRuntimeTurn (reverse of creation order)
+     runtime.turnSink = null;
++    runtime.activeTurnState = null;
+     // Only clear if this runtime still owns the pointer (not cleared by abort)
+     clearActiveTurnRuntimeIf(runtime);
+   }
+@@ -686,6 +729,91 @@ export async function setPermissionModePersistent(params = {}) {
+     + ` epoch=${epoch || '(none)'} mode=${targetPermissionMode}`);
+ }
+ 
++/**
++ * Inject a user message into the in-flight turn (CLI-parity "steering").
++ *
++ * Mirrors what the Claude Code CLI does when the user types while the agent is
++ * working: the message goes straight onto the runtime's streaming input, the
++ * CLI queues it in its internal async-message queue and delivers it at the
++ * next step boundary (or as the immediately-following turn). executeTurn's
++ * waitForIdle logic keeps the current request open until the session goes
++ * idle, so the steered turn streams to the UI like the original one.
++ *
++ * Invoked via the daemon's command-queue bypass while another turn's
++ * processRequest is active, so it must not write to stdout/stderr through the
++ * intercepted console — same constraints as setPermissionModePersistent.
++ *
++ * @param {object} params - { sessionId?: string, message?: string }
++ * @returns {Promise<boolean>} true if the message was injected into a live
++ *   turn; false when steering is disabled or no active turn exists (the
++ *   caller should fall back to a regular send).
++ */
++export async function steerMessagePersistent(params = {}) {
++  const safeParams = params || {};
++  const sessionId = safeParams.sessionId || null;
++  const text = typeof safeParams.message === 'string' ? safeParams.message.trim() : '';
++
++  const log = (msg) => {
++    const w = process.stderr._originalStderrWrite;
++    if (typeof w === 'function') {
++      w(`[STEER] ${msg}\n`, 'utf8');
++    } else {
++      process.stderr.write(`[STEER] ${msg}\n`);
++    }
++  };
++
++  if (!text) {
++    log('skipped: empty message');
++    return false;
++  }
++
++  let runtime = null;
++  if (sessionId) {
++    runtime = getRuntimeForSession(sessionId);
++  }
++  // Fall back to the active turn runtime when it belongs to the same session,
++  // covering the window before the session id is promoted onto the runtime.
++  if (!runtime || runtime.closed) {
++    const active = getActiveTurnRuntime();
++    if (active && !active.closed && (!sessionId || active.sessionId === sessionId)) {
++      runtime = active;
++    }
++  }
++
++  const turnState = runtime && !runtime.closed ? runtime.activeTurnState : null;
++  if (!runtime || runtime.closed || !runtime.turnSink || !turnState) {
++    log(`refused: no active turn sessionId=${sessionId || '(none)'}`);
++    return false;
++  }
++  // Honor the setting live, not just as captured at turn start. A turn that
++  // began before steeringEnabled was flipped on would otherwise refuse every
++  // steer for its whole lifetime, forcing the user to start a fresh turn.
++  // isSteeringEnabled reads the plugin config fresh from disk per call; when
++  // enabled, promote turnState.steeringEnabled so the executeTurn waitForIdle
++  // turn-extension logic activates for this turn too.
++  if (!turnState.steeringEnabled) {
++    if (!isSteeringEnabled()) {
++      log(`refused: steering disabled sessionId=${sessionId || '(none)'}`);
++      return false;
++    }
++    turnState.steeringEnabled = true;
++    log(`steering enabled live for in-flight turn sessionId=${sessionId || '(none)'}`);
++  }
++
++  // Bump the counter before enqueueing so executeTurn can never observe the
++  // steered message's turn without knowing it must wait for idle.
++  turnState.pendingSteerCount += 1;
++  runtime.inputStream.enqueue({
++    type: 'user',
++    session_id: runtime.sessionId || '',
++    parent_tool_use_id: null,
++    message: { role: 'user', content: [{ type: 'text', text }] }
++  });
++  touchRuntime(runtime);
++  log(`injected sessionId=${sessionId || '(none)'} pending=${turnState.pendingSteerCount}`);
++  return true;
++}
++
+ export async function abortCurrentTurn() {
+   // Atomic swap: clear first to prevent double-disposal from rapid abort calls.
+   // JS is single-threaded so assignment is atomic — only the first caller gets
+diff --git a/ai-bridge/services/claude/steering.test.js b/ai-bridge/services/claude/steering.test.js
+new file mode 100644
+index 00000000..2b31453c
+--- /dev/null
++++ b/ai-bridge/services/claude/steering.test.js
+@@ -0,0 +1,185 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { __testing, steerMessagePersistent } from './persistent-query-service.js';
++
++// ============================================================================
++// CLI-parity steering & /goal turn-extension tests
++// (plugin config ~/.codemoss/config.json "steeringEnabled" — see docs/feat/cli-parity-steering.md)
++// ============================================================================
++
++function makeRuntime() {
++  return {
++    closed: false,
++    sessionId: null,
++    runtimeSessionEpoch: 'steer-test',
++    activeTurnCount: 0,
++    stderrLines: [],
++    inputStream: {
++      enqueued: [],
++      enqueue(msg) { this.enqueued.push(msg); },
++      done() {},
++    },
++    query: { close() {} },
++  };
++}
++
++function makeRequestContext(steeringEnabled) {
++  return {
++    requestedSessionId: null,
++    runtimeSessionEpoch: 'steer-test',
++    streamingEnabled: false,
++    steeringEnabled,
++    options: { cwd: process.cwd() },
++    userMessage: {
++      type: 'user',
++      session_id: '',
++      parent_tool_use_id: null,
++      message: { role: 'user', content: [{ type: 'text', text: 'hello' }] },
++    },
++  };
++}
++
++async function waitFor(cond, ms = 2000) {
++  const start = Date.now();
++  while (!cond()) {
++    if (Date.now() - start > ms) throw new Error('waitFor timeout');
++    await new Promise((r) => setTimeout(r, 5));
++  }
++}
++
++const tick = (ms = 50) => new Promise((r) => setTimeout(r, ms));
++
++test('steering: steered message keeps the request open past result until idle', async () => {
++  const runtime = makeRuntime();
++  const ctx = makeRequestContext(true);
++
++  let finished = false;
++  const turnPromise = __testing.executeTurn(runtime, ctx).then(() => { finished = true; });
++
++  await waitFor(() => runtime.turnSink);
++  assert.equal(runtime.inputStream.enqueued.length, 1); // original user message
++
++  // CLI announces the session is busy
++  runtime.turnSink.push({ type: 'system', subtype: 'session_state_changed', state: 'running' });
++  await tick(10);
++
++  // User steers a follow-up into the in-flight turn (no sessionId → active turn fallback)
++  const steered = await steerMessagePersistent({ message: 'follow-up' });
++  assert.equal(steered, true);
++  assert.equal(runtime.inputStream.enqueued.length, 2);
++  assert.equal(runtime.activeTurnState.pendingSteerCount, 1);
++  const injected = runtime.inputStream.enqueued[1];
++  assert.equal(injected.type, 'user');
++  assert.equal(injected.message.content[0].text, 'follow-up');
++
++  // First result must NOT finish the request — a steered turn is still queued
++  runtime.turnSink.push({ type: 'result', is_error: false, result: 'ok' });
++  await tick();
++  assert.equal(finished, false);
++
++  // idle is the authoritative turn-over signal
++  runtime.turnSink.push({ type: 'system', subtype: 'session_state_changed', state: 'idle' });
++  await turnPromise;
++  assert.equal(finished, true);
++  assert.equal(runtime.activeTurnState, null);
++  assert.equal(runtime.turnSink, null);
++});
++
++test('steering disabled: request ends at first result even after a session_state_changed', async () => {
++  // Turn started with steering off (no pending steer, no goal) must break on
++  // the first result and NOT wait for idle. Disk-independent: does not invoke
++  // steerMessagePersistent (whose refusal now depends on the live settings.json
++  // re-check). Refusal itself is covered by the no-active-turn/empty tests.
++  const runtime = makeRuntime();
++  const ctx = makeRequestContext(false);
++
++  const turnPromise = __testing.executeTurn(runtime, ctx);
++  await waitFor(() => runtime.turnSink);
++
++  runtime.turnSink.push({ type: 'system', subtype: 'session_state_changed', state: 'running' });
++  await tick(10);
++  assert.equal(runtime.activeTurnState.steeringEnabled, false);
++
++  runtime.turnSink.push({ type: 'result', is_error: false, result: 'ok' });
++  await turnPromise; // completes without needing an idle signal
++  assert.equal(runtime.inputStream.enqueued.length, 1); // only the original message
++});
++
++test('steering enabled but CLI never emits session_state_changed: legacy break, no hang', async () => {
++  const runtime = makeRuntime();
++  const ctx = makeRequestContext(true);
++
++  const turnPromise = __testing.executeTurn(runtime, ctx);
++  await waitFor(() => runtime.turnSink);
++
++  const steered = await steerMessagePersistent({ message: 'follow-up' });
++  assert.equal(steered, true); // injected, but old CLI gives no idle signal
++
++  // Without sessionStateSeen the result must still end the request
++  runtime.turnSink.push({ type: 'result', is_error: false, result: 'ok' });
++  await turnPromise;
++});
++
++test('/goal: active goal keeps the request open past result until goal clears and idle', async () => {
++  const runtime = makeRuntime();
++  const ctx = makeRequestContext(true);
++
++  let finished = false;
++  const turnPromise = __testing.executeTurn(runtime, ctx).then(() => { finished = true; });
++  await waitFor(() => runtime.turnSink);
++
++  runtime.turnSink.push({ type: 'system', subtype: 'session_state_changed', state: 'running' });
++  runtime.turnSink.push({ type: 'active_goal', value: { condition: 'tests pass', iterations: 1, set_at: 1, tokens_at_start: 0 } });
++  runtime.turnSink.push({ type: 'result', is_error: false, result: 'iteration 1 done' });
++  await tick();
++  assert.equal(finished, false); // goal still active → wait for idle
++
++  runtime.turnSink.push({ type: 'active_goal', value: null });
++  runtime.turnSink.push({ type: 'result', is_error: false, result: 'goal met' });
++  runtime.turnSink.push({ type: 'system', subtype: 'session_state_changed', state: 'idle' });
++  await turnPromise;
++  assert.equal(finished, true);
++});
++
++test('steerMessagePersistent refuses when no active turn exists', async () => {
++  await __testing.resetState();
++  const steered = await steerMessagePersistent({ message: 'orphan' });
++  assert.equal(steered, false);
++});
++
++test('steerMessagePersistent refuses empty messages', async () => {
++  const steered = await steerMessagePersistent({ message: '   ' });
++  assert.equal(steered, false);
++});
++
++test('steering: turn started with steering off still accepts once turnState is promoted live', async () => {
++  // Simulate a turn whose captured steeringEnabled was false, then flipped on
++  // mid-turn by promoting turnState.steeringEnabled directly (the effect of the
++  // live loadClaudeSettings() re-check in steerMessagePersistent).
++  const runtime = makeRuntime();
++  const ctx = makeRequestContext(false);
++
++  let finished = false;
++  const turnPromise = __testing.executeTurn(runtime, ctx).then(() => { finished = true; });
++  await waitFor(() => runtime.turnSink);
++  assert.equal(runtime.activeTurnState.steeringEnabled, false);
++
++  runtime.turnSink.push({ type: 'system', subtype: 'session_state_changed', state: 'running' });
++  await tick(10);
++
++  // Promote live (what the settings re-check does), then inject.
++  runtime.activeTurnState.steeringEnabled = true;
++  runtime.activeTurnState.pendingSteerCount += 1;
++  runtime.inputStream.enqueue({
++    type: 'user', session_id: '', parent_tool_use_id: null,
++    message: { role: 'user', content: [{ type: 'text', text: 'late steer' }] },
++  });
++
++  runtime.turnSink.push({ type: 'result', is_error: false, result: 'ok' });
++  await tick();
++  assert.equal(finished, false); // now waits for idle
++
++  runtime.turnSink.push({ type: 'system', subtype: 'session_state_changed', state: 'idle' });
++  await turnPromise;
++  assert.equal(finished, true);
++});
+diff --git a/ai-bridge/services/claude/stream-event-processor.js b/ai-bridge/services/claude/stream-event-processor.js
+index be7c0523..218db9b1 100644
+--- a/ai-bridge/services/claude/stream-event-processor.js
++++ b/ai-bridge/services/claude/stream-event-processor.js
+@@ -30,7 +30,17 @@ export function createTurnState(requestContext, runtime) {
+     textBlockContentByIndex: new Map(),
+     thinkingBlockContentByIndex: new Map(),
+     finalSessionId: requestContext.requestedSessionId || runtime?.sessionId || '',
+-    accumulatedUsage: null
++    accumulatedUsage: null,
++    // CLI-parity steering & /goal support (plugin config "steeringEnabled").
++    // All fields below are inert unless steeringEnabled is true: the turn then
++    // stays open past the first `result` while steered messages or an active
++    // /goal keep the CLI busy, ending on session_state_changed 'idle' instead.
++    steeringEnabled: requestContext.steeringEnabled === true,
++    pendingSteerCount: 0,
++    goalActive: false,
++    resultSeen: false,
++    sessionStateSeen: false,
++    lastSessionState: null
+   };
+ }
+ 
+diff --git a/docs/feat/cli-parity-steering.md b/docs/feat/cli-parity-steering.md
+new file mode 100644
+index 00000000..7cfecc83
+--- /dev/null
++++ b/docs/feat/cli-parity-steering.md
+@@ -0,0 +1,56 @@
++# CLI-parity steering & /goal support (Claude)
++
++Opt-in feature that makes the plugin behave like the Claude Code CLI for two
++things:
++
++1. **Mid-turn message queueing (steering)** — a message typed while Claude is
++   still working is injected into the in-flight turn (delivered at the next
++   step boundary), instead of waiting until the whole turn finishes.
++2. **`/goal` support** — long-running goal sessions keep streaming in the
++   chat window across the goal's CLI-internal continuation turns instead of
++   the request ending at the first result. `maxTurns` is raised from 100 to
++   1000 so goal loops have headroom. Requires a Claude Code CLI/SDK version
++   that supports `/goal` (CLI ≥ 2.1.139).
++
++## Enabling
++
++This is a plugin feature flag (NOT an official Claude Code setting). Add it to
++the plugin's own config file `~/.codemoss/config.json`, at the top level:
++
++```json
++{
++  "steeringEnabled": true
++}
++```
++
++The flag is read fresh from disk by the ai-bridge daemon on every message and
++on every steer attempt, so flipping it applies immediately — even to a turn
++already in progress — without restarting the IDE or daemon. When absent or
++`false`, behavior is unchanged: queued messages are sent after the current
++turn completes.
++
++## How it works
++
++- The webview still queues messages typed while loading, but for Claude text
++  messages it also fires a `steer_message` bridge event. The daemon's
++  queue-bypass handler (`claude.steerMessage`) enqueues the message onto the
++  active runtime's streaming input; the CLI's internal async-message queue
++  takes it from there (same mechanism the CLI uses for messages typed while
++  the agent works).
++- If the daemon refuses (feature off, no active turn, or the turn just
++  ended), the message stays in the local queue and is sent after the turn —
++  the pre-existing behavior.
++- `executeTurn` no longer ends the request at the first `result` when steered
++  messages or an active `/goal` keep the session busy; it waits for the CLI's
++  `session_state_changed: idle` signal (the authoritative turn-over marker).
++  On CLIs that don't emit that signal, the legacy break-on-result behavior is
++  kept so the request can never hang.
++
++## Limitations
++
++- Messages with attachments are never steered; they queue until the turn
++  ends.
++- Codex is unaffected: `@openai/codex-sdk` exposes no mid-turn input or goal
++  API.
++- Removing a queued message from the queue UI cannot un-inject a message
++  whose steer attempt already succeeded.
+diff --git a/src/main/java/com/github/claudecodegui/handler/SessionHandler.java b/src/main/java/com/github/claudecodegui/handler/SessionHandler.java
+index e82e8db1..0ff98d01 100644
+--- a/src/main/java/com/github/claudecodegui/handler/SessionHandler.java
++++ b/src/main/java/com/github/claudecodegui/handler/SessionHandler.java
+@@ -33,6 +33,7 @@ public class SessionHandler extends BaseMessageHandler {
+     private static final String[] SUPPORTED_TYPES = {
+             "send_message",
+             "send_message_with_attachments",
++            "steer_message",
+             "interrupt_session",
+             "restart_session"
+             // Note: create_new_session should not be handled here; it should be handled by ClaudeSDKToolWindow.createNewSession()
+@@ -58,6 +59,10 @@ public class SessionHandler extends BaseMessageHandler {
+                 LOG.debug("[SessionHandler] 处理: send_message_with_attachments");
+                 handleSendMessageWithAttachments(content);
+                 return true;
++            case "steer_message":
++                LOG.debug("[SessionHandler] 处理: steer_message");
++                handleSteerMessage(content);
++                return true;
+             case "interrupt_session":
+                 LOG.debug("[SessionHandler] 处理: interrupt_session");
+                 handleInterruptSession();
+@@ -386,6 +391,65 @@ public class SessionHandler extends BaseMessageHandler {
+         });
+     }
+ 
++    /**
++     * Try to inject a queued message into the in-flight Claude turn
++     * (CLI-parity steering). Replies to the frontend via onSteerMessageResult
++     * with {queueId, steered}; steered=false means the frontend should keep
++     * the message in its local queue and send it after the turn completes.
++     */
++    private void handleSteerMessage(String content) {
++        String queueId = null;
++        String text = null;
++        try {
++            JsonObject payload = new Gson().fromJson(content, JsonObject.class);
++            if (payload != null) {
++                queueId = payload.has("queueId") && !payload.get("queueId").isJsonNull()
++                        ? payload.get("queueId").getAsString() : null;
++                text = payload.has("text") && !payload.get("text").isJsonNull()
++                        ? payload.get("text").getAsString() : null;
++            }
++        } catch (Exception e) {
++            LOG.warn("[SessionHandler] Failed to parse steer_message payload: " + e.getMessage());
++        }
++
++        final String finalQueueId = queueId;
++        if (text == null || text.trim().isEmpty()
++                || !"claude".equals(context.getSession().getProvider())) {
++            notifySteerResult(finalQueueId, false);
++            return;
++        }
++
++        final String finalText = text;
++        String sessionId = context.getSession().getSessionId();
++        context.getClaudeSDKBridge().steerMessageLive(sessionId, text)
++                .thenAccept(result -> {
++                    boolean steered = result != null && result.has("success")
++                            && result.get("success").getAsBoolean();
++                    if (steered) {
++                        // Make the injected message part of the session's
++                        // authoritative message list so it survives full
++                        // updateMessages pushes to the webview.
++                        context.getSession().appendSteeredUserMessage(finalText);
++                    }
++                    notifySteerResult(finalQueueId, steered);
++                })
++                .exceptionally(ex -> {
++                    LOG.warn("[SessionHandler] steer_message failed: " + ex.getMessage());
++                    notifySteerResult(finalQueueId, false);
++                    return null;
++                });
++    }
++
++    private void notifySteerResult(String queueId, boolean steered) {
++        JsonObject response = new JsonObject();
++        if (queueId != null) {
++            response.addProperty("queueId", queueId);
++        }
++        response.addProperty("steered", steered);
++        ApplicationManager.getApplication().invokeLater(() ->
++                callJavaScript("onSteerMessageResult", escapeJs(response.toString())));
++    }
++
+     /**
+      * Interrupt the current session.
+      */
+diff --git a/src/main/java/com/github/claudecodegui/provider/claude/ClaudeSDKBridge.java b/src/main/java/com/github/claudecodegui/provider/claude/ClaudeSDKBridge.java
+index f00b9397..5bb4eb7c 100644
+--- a/src/main/java/com/github/claudecodegui/provider/claude/ClaudeSDKBridge.java
++++ b/src/main/java/com/github/claudecodegui/provider/claude/ClaudeSDKBridge.java
+@@ -689,6 +689,91 @@ public class ClaudeSDKBridge extends BaseSDKBridge {
+         });
+     }
+ 
++    /**
++     * Inject a user message into the live daemon turn (CLI-parity steering).
++     *
++     * Bypasses the daemon command queue like {@link #setPermissionModeLive},
++     * enqueueing the message onto the streaming input of the runtime backing
++     * the in-flight turn so the CLI delivers it at the next step boundary.
++     *
++     * @param sessionId The session whose active turn should receive the message.
++     * @param message   The user message text to inject.
++     * @return {success:true} when the daemon accepted the message into an
++     *         active turn; {success:false} means the caller should fall back
++     *         to a regular send (feature disabled, no daemon, or no in-flight
++     *         turn).
++     */
++    public CompletableFuture<JsonObject> steerMessageLive(String sessionId, String message) {
++        DaemonBridge db = this.daemonCoordinator.getCurrentDaemonBridge();
++        if (db == null || !db.isAlive()) {
++            JsonObject skipped = new JsonObject();
++            skipped.addProperty("success", false);
++            skipped.addProperty("reason", "no-daemon");
++            return CompletableFuture.completedFuture(skipped);
++        }
++
++        JsonObject params = new JsonObject();
++        if (sessionId != null && !sessionId.isEmpty()) {
++            params.addProperty("sessionId", sessionId);
++        }
++        params.addProperty("message", message);
++
++        CompletableFuture<JsonObject> resultFuture = new CompletableFuture<>();
++
++        // The steerMessage path only emits a {id, done, success} signal —
++        // no streaming line output — so onLine is never invoked; we complete
++        // purely from onComplete/onError.
++        DaemonBridge.DaemonOutputCallback callback = new DaemonBridge.DaemonOutputCallback() {
++            @Override
++            public void onLine(String line) { }
++            @Override
++            public void onStderr(String text) { }
++            @Override
++            public void onError(String error) {
++                if (!resultFuture.isDone()) {
++                    JsonObject err = new JsonObject();
++                    err.addProperty("success", false);
++                    err.addProperty("error", error);
++                    resultFuture.complete(err);
++                }
++            }
++            @Override
++            public void onComplete(boolean success) {
++                if (!resultFuture.isDone()) {
++                    JsonObject ok = new JsonObject();
++                    ok.addProperty("success", success);
++                    resultFuture.complete(ok);
++                }
++            }
++        };
++
++        try {
++            CompletableFuture<Boolean> commandFuture = db.sendCommand("claude.steerMessage", params, callback);
++            commandFuture.exceptionally(ex -> {
++                if (!resultFuture.isDone()) {
++                    JsonObject err = new JsonObject();
++                    err.addProperty("success", false);
++                    err.addProperty("error", ex.getMessage());
++                    resultFuture.complete(err);
++                }
++                return false;
++            });
++        } catch (Exception e) {
++            LOG.error("[ClaudeSDKBridge] steerMessageLive failed: " + e.getMessage(), e);
++            JsonObject err = new JsonObject();
++            err.addProperty("success", false);
++            err.addProperty("error", e.getMessage());
++            return CompletableFuture.completedFuture(err);
++        }
++
++        return resultFuture.orTimeout(10, TimeUnit.SECONDS).exceptionally(ex -> {
++            JsonObject err = new JsonObject();
++            err.addProperty("success", false);
++            err.addProperty("error", "steerMessage timed out after 10 seconds");
++            return err;
++        });
++    }
++
+     // ============================================================================
+     // Daemon mode message sending
+     // ============================================================================
+diff --git a/src/main/java/com/github/claudecodegui/session/ClaudeSession.java b/src/main/java/com/github/claudecodegui/session/ClaudeSession.java
+index 091fffea..6416a21a 100644
+--- a/src/main/java/com/github/claudecodegui/session/ClaudeSession.java
++++ b/src/main/java/com/github/claudecodegui/session/ClaudeSession.java
+@@ -494,6 +494,25 @@ public class ClaudeSession {
+         return messageOrchestrator.syncUserMessageUuidsAfterSend();
+     }
+ 
++    /**
++     * Append a steered (mid-turn injected) user message to the session state so
++     * it renders in the transcript. The daemon has already delivered the text
++     * to the in-flight turn; without this the message would exist only in the
++     * webview's local state and be wiped by the next full updateMessages push.
++     * Unlike updateSessionStateForSend this must not touch busy/loading (the
++     * turn is still running) and must not launch a request.
++     */
++    public void appendSteeredUserMessage(String text) {
++        String normalized = text != null ? text.trim() : "";
++        if (normalized.isEmpty()) {
++            return;
++        }
++        Message userMessage = contextService.buildUserMessage(normalized, null);
++        state.addMessage(userMessage);
++        state.updateLastModifiedTime();
++        callbackFacade.notifyMessageUpdate(state.getMessages());
++    }
++
+     /**
+      * Interrupt the current execution.
+      */
+diff --git a/webview/src/App.tsx b/webview/src/App.tsx
+index c3e6c9b1..6fb193b4 100644
+--- a/webview/src/App.tsx
++++ b/webview/src/App.tsx
+@@ -341,8 +341,29 @@ const App = () => {
+     queue: messageQueue,
+     enqueue: enqueueMessage,
+     dequeue: dequeueMessage,
++    resolveSteer,
+   } = useMessageQueue({ isLoading: loading, onExecute: executeMessage });
+ 
++  // CLI-parity steering results (plugin config "steeringEnabled"): the backend
++  // reports whether a queued message was injected into the in-flight turn.
++  // Injected → drop it from the queue (Java appends it to the session's
++  // authoritative message list, which renders it in the transcript); refused →
++  // keep it queued and send it after the turn completes (legacy behavior).
++  // Do NOT optimistically append locally: additions are wiped by the next
++  // full updateMessages push from Java.
++  useEffect(() => {
++    window.onSteerMessageResult = (json: string) => {
++      try {
++        const { queueId, steered } = JSON.parse(json) as { queueId?: string; steered?: boolean };
++        if (!queueId) return;
++        resolveSteer(queueId, steered === true);
++      } catch (e) {
++        console.error('[Steer] Failed to handle steer result', e);
++      }
++    };
++    return () => { window.onSteerMessageResult = undefined; };
++  }, [resolveSteer]);
++
+   // handleSubmit with queue support (new session and local commands bypass loading check)
+   const handleSubmit = useCallback((content: string, attachments?: Attachment[]) => {
+     const text = content.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+@@ -375,7 +396,23 @@ const App = () => {
+     }
+     // If loading, add to queue
+     if (loading) {
+-      enqueueMessage(content, attachments);
++      // For Claude text messages, also try CLI-parity steering: inject into
++      // the in-flight turn like the CLI does. The backend refuses when the
++      // feature is disabled (~/.codemoss/config.json "steeringEnabled") or no turn is
++      // active, in which case the item simply drains after the turn as before.
++      const attemptSteer = currentProvider === 'claude' && !hasAttachments;
++      const queueId = enqueueMessage(content, attachments, { steerPending: attemptSteer });
++      if (attemptSteer) {
++        const sent = sendBridgeEvent('steer_message', JSON.stringify({ queueId, text }));
++        if (!sent) {
++          resolveSteer(queueId, false);
++        } else {
++          // Safety net: never leave an item steer-pending forever if the
++          // backend response is lost (resolveSteer is a no-op if already
++          // settled or removed).
++          setTimeout(() => resolveSteer(queueId, false), 15000);
++        }
++      }
+       return;
+     }
+     hookHandleSubmit(content, attachments);
+diff --git a/webview/src/global.d.ts b/webview/src/global.d.ts
+index 7604841a..97645706 100644
+--- a/webview/src/global.d.ts
++++ b/webview/src/global.d.ts
+@@ -79,6 +79,13 @@ interface Window {
+    */
+   onContextUsageError?: (message: string, requestId?: string) => void;
+ 
++  /**
++   * CLI-parity steering result callback - payload {queueId, steered}.
++   * steered=true means the queued message was injected into the in-flight
++   * turn; false means it should drain after the turn completes.
++   */
++  onSteerMessageResult?: (json: string) => void;
++
+   /**
+    * Add single history message (used for Codex session loading)
+    */
+diff --git a/webview/src/hooks/useMessageQueue.ts b/webview/src/hooks/useMessageQueue.ts
+index 2b69552d..c94c433f 100644
+--- a/webview/src/hooks/useMessageQueue.ts
++++ b/webview/src/hooks/useMessageQueue.ts
+@@ -6,6 +6,11 @@ export interface QueuedMessage {
+   content: string;
+   attachments?: Attachment[];
+   queuedAt: number;
++  /**
++   * True while a CLI-parity steer attempt is in flight for this item.
++   * The auto-drain skips such items; resolveSteer() settles them.
++   */
++  steerPending?: boolean;
+ }
+ 
+ export interface UseMessageQueueOptions {
+@@ -18,12 +23,18 @@ export interface UseMessageQueueOptions {
+ export interface UseMessageQueueReturn {
+   /** Current queue */
+   queue: QueuedMessage[];
+-  /** Add message to queue */
+-  enqueue: (content: string, attachments?: Attachment[]) => void;
++  /** Add message to queue; returns the queued item's id */
++  enqueue: (content: string, attachments?: Attachment[], opts?: { steerPending?: boolean }) => string;
+   /** Remove message from queue by id */
+   dequeue: (id: string) => void;
+   /** Clear entire queue */
+   clearQueue: () => void;
++  /**
++   * Settle a steer attempt: steered=true removes the item (the backend
++   * injected it into the in-flight turn); steered=false clears the pending
++   * flag so the item drains normally after the turn completes.
++   */
++  resolveSteer: (id: string, steered: boolean) => void;
+   /** Whether queue has items */
+   hasQueuedMessages: boolean;
+ }
+@@ -37,7 +48,11 @@ export function useMessageQueue({
+   onExecute,
+ }: UseMessageQueueOptions): UseMessageQueueReturn {
+   const [queue, setQueue] = useState<QueuedMessage[]>([]);
++  // Bumped when a steer resolution may have left ready items behind while
++  // idle, so the drain effect runs again outside a loading transition.
++  const [drainTick, setDrainTick] = useState(0);
+   const prevLoadingRef = useRef(isLoading);
++  const lastDrainTickRef = useRef(0);
+   const isExecutingFromQueueRef = useRef(false);
+ 
+   // Generate unique ID
+@@ -46,14 +61,16 @@ export function useMessageQueue({
+   }, []);
+ 
+   // Add message to queue
+-  const enqueue = useCallback((content: string, attachments?: Attachment[]) => {
++  const enqueue = useCallback((content: string, attachments?: Attachment[], opts?: { steerPending?: boolean }) => {
+     const newItem: QueuedMessage = {
+       id: generateId(),
+       content,
+       attachments,
+       queuedAt: Date.now(),
++      ...(opts?.steerPending ? { steerPending: true } : {}),
+     };
+     setQueue(prev => [...prev, newItem]);
++    return newItem.id;
+   }, [generateId]);
+ 
+   // Remove message from queue
+@@ -66,15 +83,38 @@ export function useMessageQueue({
+     setQueue([]);
+   }, []);
+ 
++  // Settle a steer attempt for a queued item
++  const resolveSteer = useCallback((id: string, steered: boolean) => {
++    if (steered) {
++      // Message was injected into the in-flight turn — drop it from the queue.
++      setQueue(prev => prev.filter(item => item.id !== id));
++    } else {
++      setQueue(prev => prev.map(item => (
++        item.id === id ? { ...item, steerPending: false } : item
++      )));
++    }
++    // If the turn ended while the steer was in flight, the loading transition
++    // that normally drains the queue has already passed — kick it again.
++    setDrainTick(tick => tick + 1);
++  }, []);
++
+   // Auto-execute next message when loading completes
+   useEffect(() => {
+     // Detect transition from loading to not loading
+     const wasLoading = prevLoadingRef.current;
+     prevLoadingRef.current = isLoading;
++    const transition = wasLoading && !isLoading;
++    const steerKick = drainTick !== lastDrainTickRef.current;
++    lastDrainTickRef.current = drainTick;
++
++    // Only drain on the loading→idle transition or a steer-resolution kick
++    if (!transition && !steerKick) return;
+ 
+-    // If just finished loading and queue has items, execute next
+-    if (wasLoading && !isLoading && !isExecutingFromQueueRef.current && queue.length > 0) {
++    if (!isLoading && !isExecutingFromQueueRef.current && queue.length > 0) {
+       const nextMessage = queue[0];
++      // A steer attempt is still in flight for the head item — wait for its
++      // resolution (which re-kicks this effect via drainTick).
++      if (nextMessage.steerPending) return;
+       isExecutingFromQueueRef.current = true;
+ 
+       // Remove from queue first
+@@ -86,13 +126,14 @@ export function useMessageQueue({
+         isExecutingFromQueueRef.current = false;
+       }, 50);
+     }
+-  }, [isLoading, queue, onExecute]);
++  }, [isLoading, queue, drainTick, onExecute]);
+ 
+   return {
+     queue,
+     enqueue,
+     dequeue,
+     clearQueue,
++    resolveSteer,
+     hasQueuedMessages: queue.length > 0,
+   };
+ }
